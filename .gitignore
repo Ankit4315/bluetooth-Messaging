@@ -44,3 +44,26 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# macOS metadata (._* files can appear on external drives)
+._*
+
+# Native build output and caches
+**/android/.gradle/
+**/android/.kotlin/
+**/android/app/.cxx/
+/android/build/
+**/ios/Pods/
+**/macos/Pods/
+**/DerivedData/
+**/xcuserdata/
+
+# Local environment and signing secrets
+.env
+.env.*
+!.env.example
+**/android/key.properties
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
