@@ -12,6 +12,11 @@ dependencies:
   flutter:
     sdk: flutter
 
+  flutter_blue_plus: ^1.31.0
+  flutter_ble_peripheral: ^3.0.0
+  permission_handler: ^11.3.0
+  uuid: ^4.3.3
+
   cupertino_icons: ^1.0.8
 
 dev_dependencies:
