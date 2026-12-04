@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'services/radio_manager.dart';
 import 'models/mesh_packet.dart';
 
@@ -51,8 +52,22 @@ class _ChatScreenState extends State<ChatScreen> {
     await _radioManager.initialize();
   }
 
+  @override
+  void dispose() {
+    _radioManager.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
   void _sendMessage() {
     if (_controller.text.trim().isEmpty) return;
+
+    if (_radioManager.peerNames.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('No device connected. Message was not delivered.'),
+      ));
+      return;
+    }
 
     // 1. Send over the radio waves
     _radioManager.broadcastMessage(_controller.text, _myUserId);
@@ -78,6 +93,10 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
+          ListenableBuilder(
+            listenable: _radioManager,
+            builder: (context, _) => RadioStatusBar(radio: _radioManager),
+          ),
           Expanded(
             child: ListView.builder(
               padding: const EdgeInsets.all(16),
@@ -135,6 +154,80 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           )
         ],
+      ),
+    );
+  }
+}
+
+/// Shows whether Bluetooth is on and who we are connected to.
+class RadioStatusBar extends StatelessWidget {
+  const RadioStatusBar({super.key, required this.radio});
+
+  final RadioManager radio;
+
+  @override
+  Widget build(BuildContext context) {
+    final peers = radio.peerNames;
+    final (IconData icon, Color color, String title, String detail) =
+        switch (radio.state) {
+      RadioState.starting => (
+          Icons.bluetooth,
+          Colors.grey,
+          'Checking Bluetooth...',
+          '',
+        ),
+      RadioState.permissionDenied => (
+          Icons.bluetooth_disabled,
+          Colors.red,
+          'Bluetooth permission needed',
+          'Allow "Nearby devices", then restart the app',
+        ),
+      RadioState.unavailable => (
+          Icons.bluetooth_disabled,
+          Colors.red,
+          'Bluetooth is not available',
+          '',
+        ),
+      RadioState.off => (
+          Icons.bluetooth_disabled,
+          Colors.red,
+          'Bluetooth is off',
+          'Turn it on to find other devices',
+        ),
+      RadioState.on when peers.isNotEmpty => (
+          Icons.bluetooth_connected,
+          Colors.green,
+          'Connected to ${peers.length} device(s)',
+          peers.join(', '),
+        ),
+      RadioState.on => (
+          Icons.bluetooth_searching,
+          Colors.orange,
+          'Bluetooth is on. No one connected',
+          '${radio.isScanning ? 'Searching' : 'Not searching'} - '
+              '${radio.isVisible ? 'visible to others' : 'not visible to others'}',
+        ),
+    };
+
+    return Material(
+      color: color.withValues(alpha: 0.12),
+      child: ListTile(
+        dense: true,
+        leading: Icon(icon, color: color),
+        title: Text(title),
+        subtitle: detail.isEmpty ? null : Text(detail),
+        trailing: switch (radio.state) {
+          RadioState.off when Theme.of(context).platform == TargetPlatform.android =>
+            TextButton(
+              onPressed: radio.turnOnBluetooth,
+              child: const Text('Turn on'),
+            ),
+          RadioState.permissionDenied => const TextButton(
+              onPressed: openAppSettings,
+              child: Text('Settings'),
+            ),
+          _ => null,
+        },
       ),
     );
   }
