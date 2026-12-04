@@ -12,6 +12,7 @@ class MainActivity: FlutterActivity() {
     private val CHANNEL = "mesh.gatt.server"
     private var gattServer: BluetoothGattServer? = null
     private var methodChannel: MethodChannel? = null
+    private var identity = ByteArray(0)
 
     private val SERVICE_UUID = UUID.fromString("12345678-1234-5678-1234-567812345678")
     private val CHAR_UUID = UUID.fromString("87654321-4321-8765-4321-876543210987")
@@ -21,6 +22,7 @@ class MainActivity: FlutterActivity() {
         methodChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         methodChannel?.setMethodCallHandler { call, result ->
             if (call.method == "startGattServer") {
+                identity = (call.arguments as? String ?: "").toByteArray()
                 startGattServer()
                 result.success(true)
             } else {
@@ -32,7 +34,19 @@ class MainActivity: FlutterActivity() {
     @SuppressLint("MissingPermission")
     private fun startGattServer() {
         val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        gattServer?.close()
         gattServer = manager.openGattServer(this, object : BluetoothGattServerCallback() {
+            // Tell a connecting device who we are
+            override fun onCharacteristicReadRequest(
+                device: BluetoothDevice,
+                requestId: Int,
+                offset: Int,
+                characteristic: BluetoothGattCharacteristic
+            ) {
+                val data = identity.copyOfRange(minOf(offset, identity.size), identity.size)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, data)
+            }
+
             override fun onCharacteristicWriteRequest(
                 device: BluetoothDevice,
                 requestId: Int,
@@ -48,7 +62,7 @@ class MainActivity: FlutterActivity() {
                 }
                 // Pass incoming bytes back to Flutter on the UI thread
                 runOnUiThread {
-                    methodChannel?.invokeMethod("onBytesReceived", value.toList())
+                    methodChannel?.invokeMethod("onBytesReceived", value)
                 }
             }
         })
@@ -56,8 +70,8 @@ class MainActivity: FlutterActivity() {
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val characteristic = BluetoothGattCharacteristic(
             CHAR_UUID,
-            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_WRITE
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_WRITE or BluetoothGattCharacteristic.PERMISSION_READ
         )
         service.addCharacteristic(characteristic)
         gattServer?.addService(service)

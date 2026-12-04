@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -21,22 +23,44 @@ class RadioManager extends ChangeNotifier {
 
   void Function(MeshPacket packet)? onMessageReceived;
 
-  final List<BluetoothCharacteristic> _connectedPeers = [];
+  /// Temporary name for this session, which other devices read when they connect
+  final String myId =
+      'User-${Random().nextInt(0x1000000).toRadixString(16).padLeft(6, '0')}';
+
+  final Map<String, BluetoothCharacteristic> _peers = {}; // by peer id
+  final Map<String, List<MeshPacket>> _conversations = {}; // by peer id
   final Set<String> _seenMessageIds = {};
   final Set<DeviceIdentifier> _connecting = {};
+  final Set<DeviceIdentifier> _failed = {};
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   bool _disposed = false;
 
   RadioState state = RadioState.starting;
   bool isScanning = false; // looking for other devices
   bool isVisible = false; // other devices can find us
+  List<ScanResult> nearbyDevices = []; // devices running this app
 
-  List<String> get peerNames => [
-        for (final peer in _connectedPeers)
-          peer.device.platformName.isNotEmpty
-              ? peer.device.platformName
-              : peer.remoteId.str,
-      ];
+  List<String> get peerNames => _peers.keys.toList();
+
+  /// Everyone we are connected to or have exchanged messages with
+  List<String> get contacts => {..._peers.keys, ..._conversations.keys}.toList();
+
+  bool isConnectedTo(String peerId) => _peers.containsKey(peerId);
+
+  bool isConnecting(DeviceIdentifier id) => _connecting.contains(id);
+
+  bool hasFailed(DeviceIdentifier id) => _failed.contains(id);
+
+  /// The name of the connected peer on this device, or null if not connected
+  String? peerIdFor(DeviceIdentifier id) {
+    for (final entry in _peers.entries) {
+      if (entry.value.remoteId == id) return entry.key;
+    }
+    return null;
+  }
+
+  List<MeshPacket> messagesWith(String peerId) =>
+      List.unmodifiable(_conversations[peerId] ?? const <MeshPacket>[]);
 
   Future<void> initialize() async {
     try {
@@ -72,9 +96,8 @@ class RadioManager extends ChangeNotifier {
 
       // Look for other devices running the app
       _subscriptions.add(FlutterBluePlus.onScanResults.listen((results) {
-        for (final result in results) {
-          _connectToPeer(result.device);
-        }
+        nearbyDevices = results;
+        _notify();
       }));
 
       // Start the radio every time Bluetooth is switched on
@@ -106,7 +129,8 @@ class RadioManager extends ChangeNotifier {
         _setState(RadioState.on);
         await _startRadio();
       case BluetoothAdapterState.off:
-        _connectedPeers.clear();
+        _peers.clear();
+        nearbyDevices = [];
         isVisible = false;
         _setState(RadioState.off);
       case BluetoothAdapterState.unauthorized:
@@ -122,7 +146,7 @@ class RadioManager extends ChangeNotifier {
     // Make this device discoverable
     try {
       if (Platform.isAndroid) {
-        await _gattChannel.invokeMethod('startGattServer');
+        await _gattChannel.invokeMethod('startGattServer', myId);
       }
       await FlutterBlePeripheral().start(
         advertiseData: const AdvertiseDataCore(serviceUuid: appServiceUuid),
@@ -137,8 +161,9 @@ class RadioManager extends ChangeNotifier {
     try {
       await FlutterBluePlus.startScan(
         withServices: [Guid(appServiceUuid)],
-        continuousUpdates: true, // lets us reconnect to a lost peer
-        continuousDivisor: 8,
+        continuousUpdates: true,
+        continuousDivisor: 4,
+        removeIfGone: const Duration(seconds: 30),
       );
     } catch (e) {
       debugPrint("Scan error: $e");
@@ -163,52 +188,106 @@ class RadioManager extends ChangeNotifier {
     super.dispose();
   }
 
-  Future<void> broadcastMessage(String text, String myUserId) async {
-    final packet = MeshPacket(
-      msgId: DateTime.now().millisecondsSinceEpoch.toString(),
-      senderId: myUserId,
-      payload: text,
-    );
+  /// Sends a message to one connected device only. Returns false if it failed.
+  Future<bool> sendDirectMessage(String peerId, String text) async {
+    final peer = _peers[peerId];
+    if (peer == null) return false;
 
+    final packet = _newPacket(text, recipientId: peerId, ttl: 1);
+    try {
+      await peer.write(packet.toBytes(), withoutResponse: false);
+    } catch (e) {
+      debugPrint("Write failed: $e");
+      return false;
+    }
+    _addToConversation(peerId, packet);
+    return true;
+  }
+
+  Future<void> broadcastMessage(String text) async {
+    final packet = _newPacket(text);
     _seenMessageIds.add(packet.msgId);
     await _writeToAllPeers(packet.toBytes());
   }
 
-  Future<void> _connectToPeer(BluetoothDevice device) async {
-    if (device.isConnected || !_connecting.add(device.remoteId)) return;
+  MeshPacket _newPacket(String text,
+      {String? recipientId, int ttl = 3, bool isHello = false}) {
+    return MeshPacket(
+      msgId: '$myId-${DateTime.now().microsecondsSinceEpoch}',
+      senderId: myId,
+      recipientId: recipientId,
+      isHello: isHello,
+      ttl: ttl,
+      payload: text,
+    );
+  }
+
+  void _addToConversation(String peerId, MeshPacket packet) {
+    _conversations.putIfAbsent(peerId, () => []).add(packet);
+    _notify();
+  }
+
+  /// Connects to a nearby device. Returns its name, or null if it failed.
+  /// With [sayHello] the other device is asked to connect back, so it can reply.
+  Future<String?> connect(BluetoothDevice device, {bool sayHello = true}) async {
+    final existing = peerIdFor(device.remoteId);
+    if (existing != null) return existing;
+    if (!_connecting.add(device.remoteId)) return null;
+    _failed.remove(device.remoteId);
+    _notify();
 
     try {
       // connect() also requests a 512 byte MTU on Android
-      await device.connect(autoConnect: false);
+      await device.connect(timeout: const Duration(seconds: 15));
 
       // Drop the peer from the list when the link is lost
       final connection = device.connectionState.listen((connectionState) {
         if (connectionState == BluetoothConnectionState.disconnected) {
-          _connectedPeers.removeWhere((c) => c.remoteId == device.remoteId);
+          _peers.removeWhere((_, c) => c.remoteId == device.remoteId);
           _notify();
         }
       });
       device.cancelWhenDisconnected(connection, delayed: true, next: true);
 
       final services = await device.discoverServices();
-      for (final service in services) {
-        if (service.uuid != Guid(appServiceUuid)) continue;
-        for (final characteristic in service.characteristics) {
-          if (characteristic.uuid != Guid(rxCharacteristicUuid)) continue;
-          _connectedPeers.removeWhere((c) => c.remoteId == device.remoteId);
-          _connectedPeers.add(characteristic);
-          _notify();
+      final characteristic = services
+          .where((s) => s.uuid == Guid(appServiceUuid))
+          .expand((s) => s.characteristics)
+          .firstWhere((c) => c.uuid == Guid(rxCharacteristicUuid));
 
-          // Subscribe to incoming data from this peer
-          device.cancelWhenDisconnected(
-              characteristic.onValueReceived.listen(_handleIncomingBytes));
-          await characteristic.setNotifyValue(true);
-        }
+      // Ask the other device who it is
+      final peerId = utf8.decode(await characteristic.read());
+      if (peerId.isEmpty) throw StateError('Device did not send a name');
+
+      if (sayHello) {
+        final hello = _newPacket('', recipientId: peerId, ttl: 1, isHello: true);
+        await characteristic.write(hello.toBytes(), withoutResponse: false);
       }
+      _peers[peerId] = characteristic;
+      return peerId;
     } catch (e) {
       debugPrint("Connection error: $e");
+      _failed.add(device.remoteId);
+      await device.disconnect().catchError((_) {});
+      return null;
     } finally {
       _connecting.remove(device.remoteId);
+      _notify();
+    }
+  }
+
+  /// Someone connected to us. Find them among the nearby devices and connect.
+  Future<void> _connectBack(String wantedPeerId) async {
+    for (final result in List.of(nearbyDevices)) {
+      if (isConnectedTo(wantedPeerId)) return;
+      if (peerIdFor(result.device.remoteId) != null) continue;
+      final peerId = await connect(result.device, sayHello: false);
+      if (peerId != null && peerId != wantedPeerId) {
+        // Not the one who called, and the user did not ask for this link
+        _peers.remove(peerId);
+        await result.device.disconnect().catchError((_) {});
+        _notify();
+      }
     }
   }
 
@@ -219,10 +298,23 @@ class RadioManager extends ChangeNotifier {
       // 1. Deduplication check
       if (!_seenMessageIds.add(packet.msgId)) return;
 
-      // 2. Deliver to the Chat UI
+      // 2. One-to-one messages are only for the named device, never forwarded
+      if (packet.recipientId != null) {
+        if (packet.recipientId != myId) return;
+        if (packet.isHello) {
+          _conversations.putIfAbsent(packet.senderId, () => []);
+          _notify();
+          _connectBack(packet.senderId);
+        } else {
+          _addToConversation(packet.senderId, packet);
+        }
+        return;
+      }
+
+      // 3. Deliver broadcasts
       onMessageReceived?.call(packet);
 
-      // 3. Mesh Forwarding (if hops remain)
+      // 4. Mesh Forwarding (if hops remain)
       if (packet.ttl > 1) {
         packet.ttl -= 1;
         _writeToAllPeers(packet.toBytes());
@@ -233,7 +325,7 @@ class RadioManager extends ChangeNotifier {
   }
 
   Future<void> _writeToAllPeers(List<int> bytes) async {
-    for (final characteristic in List.of(_connectedPeers)) {
+    for (final characteristic in List.of(_peers.values)) {
       try {
         await characteristic.write(bytes, withoutResponse: false);
       } catch (e) {
