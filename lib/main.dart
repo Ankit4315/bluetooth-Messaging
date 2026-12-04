@@ -31,7 +31,7 @@ class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _controller = TextEditingController();
 
   // Generate a temporary mock user ID for this session
-  final String _myUserId = "user_\${DateTime.now().millisecondsSinceEpoch}";
+  final String _myUserId = "user_${DateTime.now().millisecondsSinceEpoch}";
 
   @override
   void initState() {
@@ -40,14 +40,15 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _initRadio() async {
-    await _radioManager.initialize();
-
     // Listen for incoming hardware data and update UI
     _radioManager.onMessageReceived = (packet) {
+      if (!mounted) return;
       setState(() {
         _messages.add(packet);
       });
     };
+
+    await _radioManager.initialize();
   }
 
   void _sendMessage() {

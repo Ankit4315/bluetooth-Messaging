@@ -1,4 +1,4 @@
-package com.example.bluetooth_massaging // Keep your actual package name here
+package com.example.bluetooth_messging
 
 import android.annotation.SuppressLint
 import android.bluetooth.*
